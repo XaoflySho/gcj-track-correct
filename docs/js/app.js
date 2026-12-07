@@ -11,9 +11,12 @@ import {
   fmtCst,
   haversineM,
   initMap,
+  invalidateMap,
   moveSelectMarker,
   nearestPoint,
   pickRadiusM,
+  refitMap,
+  setViewPadding,
   MAX_SPAN_S,
   POINT_WARN_LIMIT,
   setPickHandler,
@@ -30,12 +33,23 @@ async function peekFormat(file) {
 }
 
 const el = {
+  rail: document.getElementById("rail"),
+  drawerToggle: document.getElementById("drawerToggle"),
+  results: document.getElementById("results"),
+  resultCard: document.getElementById("resultCard"),
+  detailCard: document.getElementById("detailCard"),
+  sheetToggle: document.getElementById("sheetToggle"),
+  detailFold: document.getElementById("detailFold"),
+  previewToggle: document.getElementById("previewToggle"),
+  previewFold: document.getElementById("previewFold"),
+  previewBody: document.getElementById("previewBody"),
   fileInput: document.getElementById("fileInput"),
   fileName: document.getElementById("fileName"),
+  formatChip: document.getElementById("formatChip"),
   noDedupe: document.getElementById("noDedupe"),
   btnCorrect: document.getElementById("btnCorrect"),
   btnDownload: document.getElementById("btnDownload"),
-  status: document.getElementById("status"),
+  toasts: document.getElementById("toasts"),
   stats: document.getElementById("stats"),
   tables: document.getElementById("tables"),
   previewBlock: document.getElementById("previewBlock"),
@@ -55,8 +69,6 @@ const el = {
   btnPrevPick: document.getElementById("btnPrevPick"),
   btnNextPick: document.getElementById("btnNextPick"),
   pickBar: document.getElementById("pickBar"),
-  pickIdle: document.getElementById("pickIdle"),
-  pickActive: document.getElementById("pickActive"),
   btnClosePick: document.getElementById("btnClosePick"),
 };
 
@@ -73,9 +85,35 @@ const state = {
 
 let worker = null;
 
+let toastTimer = 0;
+
 function setStatus(text, kind) {
-  el.status.textContent = text;
-  el.status.className = kind || "";
+  const value = text || "";
+  const current = el.toasts.querySelector(".toast");
+  const tone = kind || "";
+  if (value && current && current.textContent === value && current.dataset.tone === tone) return;
+  window.clearTimeout(toastTimer);
+  if (!value) {
+    if (current) current.remove();
+    return;
+  }
+  const node = current || document.createElement("div");
+  node.dataset.tone = tone;
+  node.className = "toast" + (tone ? " " + tone : "");
+  node.textContent = value;
+  if (!current) {
+    node.addEventListener("click", () => {
+      window.clearTimeout(toastTimer);
+      node.remove();
+    });
+    el.toasts.appendChild(node);
+  }
+  const sticky = !tone && value.startsWith("正在");
+  if (sticky) return;
+  const ms = tone === "err" ? 6000 : tone === "warn" ? 5000 : 3200;
+  toastTimer = window.setTimeout(() => {
+    if (node.isConnected) node.remove();
+  }, ms);
 }
 
 function downloadBlob(filename, blob) {
@@ -102,10 +140,30 @@ function escapeHtml(s) {
 
 function renderStats(result) {
   el.stats.classList.remove("hidden");
-  const kind = result.format === "dol" ? "人生点点 / DoL" : "一生足迹";
-  el.stats.innerHTML =
-    `<p>格式 <b>${kind}</b> · 输入 <b>${result.totalIn.toLocaleString()}</b> 点 · 输出 <b>${result.totalOut.toLocaleString()}</b> 点</p>` +
-    `<p>GCJ→WGS 转换 <b>${result.fixedTotal}</b> · 删除 <b>${result.removedTotal}</b></p>`;
+  const cells = [
+    [result.totalIn, "输入"],
+    [result.totalOut, "输出"],
+    [result.fixedTotal, "转换"],
+    [result.removedTotal, "删除"],
+  ];
+  el.stats.innerHTML = cells
+    .map(
+      ([n, label]) =>
+        `<div><b>${Number(n).toLocaleString()}</b><span>${label}</span></div>`
+    )
+    .join("");
+}
+
+function splitCst(value) {
+  const [day, clock] = String(value || "").split(" ");
+  return [day || "", (clock || "").slice(0, 5)];
+}
+
+function tripButton(s, meta) {
+  return `<button type="button" class="trip" data-t0="${escapeHtml(s.t0)}" data-t1="${escapeHtml(s.t1)}">
+    <span class="trip-time">${escapeHtml(s.t0)} → ${escapeHtml(s.t1)}</span>
+    <span class="trip-meta">${meta}</span>
+  </button>`;
 }
 
 function renderOptionalExtras(result) {
@@ -114,27 +172,20 @@ function renderOptionalExtras(result) {
   const removed = result.removedIndices || [];
   let html = "";
   if (runs.length) {
-    html += `<div class="section-title">GCJ 块（已转换）</div>`;
-    html += `<ul class="hint" style="padding-left:18px">`;
-    for (const line of runs) {
-      html += `<li>${escapeHtml(line)}</li>`;
-    }
+    html += `<div class="section-title">GCJ 块（已转换）</div><ul class="extra-list">`;
+    for (const line of runs) html += `<li>${escapeHtml(line)}</li>`;
     html += `</ul>`;
   }
   if (removed.length) {
-    html += `<div class="section-title">删除的点</div>`;
-    html += `<ul class="hint" style="padding-left:18px">`;
+    html += `<div class="section-title">删除的点</div><ul class="extra-list">`;
     for (const idx of removed) {
       html += `<li>原始行号约 ${idx + 2}（0-based index ${idx}）</li>`;
     }
     html += `</ul>`;
   }
   if (warns.length) {
-    html += `<div class="section-title">残留警告跳变</div>`;
-    html += `<ul class="hint" style="padding-left:18px">`;
-    for (const line of warns) {
-      html += `<li>${escapeHtml(line)}</li>`;
-    }
+    html += `<div class="section-title">残留警告跳变</div><ul class="extra-list">`;
+    for (const line of warns) html += `<li>${escapeHtml(line)}</li>`;
     html += `</ul>`;
   }
   return html;
@@ -155,37 +206,29 @@ function renderTables(result) {
   if (!corrected.length) {
     html += `<p class="hint">未检测到 GCJ 污染。</p>`;
   } else {
-    html += `<div class="table-wrap"><table><thead><tr>
-      <th>开始（CST）</th><th>结束</th><th class="num">转换</th><th class="num">删除</th>
-      <th class="num">切换</th><th class="num">最高速</th></tr></thead><tbody>`;
+    html += `<div class="trip-list">`;
     for (const s of corrected) {
-      html += `<tr>
-        <td>${escapeHtml(s.t0)}</td><td>${escapeHtml(s.t1)}</td>
-        <td class="num">${s.fixed}</td><td class="num">${s.removed}</td>
-        <td class="num">${s.switches}</td><td class="num">${s.max_spd.toFixed(1)}</td>
-      </tr>`;
+      html += tripButton(
+        s,
+        `转换 ${s.fixed} · 删除 ${s.removed} · 切换 ${s.switches} · 最高速 ${s.max_spd.toFixed(1)}`
+      );
     }
-    html += `</tbody></table></div>`;
+    html += `</div>`;
   }
 
   html += `<div class="section-title">驾车行程（按切换次数）</div>`;
   if (!top.length) {
     html += `<p class="hint">无驾车行程。</p>`;
   } else {
-    html += `<div class="table-wrap"><table><thead><tr>
-      <th>开始（CST）</th><th class="num">点数</th><th class="num">切换</th>
-      <th class="num">转换</th><th>状态</th></tr></thead><tbody>`;
+    html += `<div class="trip-list">`;
     for (const s of top) {
       const kind = s.fixed ? "已纠偏" : s.switches === 0 ? "干净" : "已检测未改";
-      html += `<tr>
-        <td>${escapeHtml(s.t0)}</td>
-        <td class="num">${s.n_in}</td>
-        <td class="num">${s.switches}</td>
-        <td class="num">${s.fixed}</td>
-        <td>${kind}</td>
-      </tr>`;
+      html += tripButton(
+        s,
+        `${s.n_in} 点 · 切换 ${s.switches} · 转换 ${s.fixed} · ${kind}`
+      );
     }
-    html += `</tbody></table></div>`;
+    html += `</div>`;
   }
   html += renderOptionalExtras(result);
   el.tables.innerHTML = html;
@@ -248,26 +291,22 @@ function currentWindow() {
 }
 
 function previewVisible() {
-  return !!(state.result && el.previewBlock && !el.previewBlock.classList.contains("hidden"));
+  return !!(state.result && el.results && !el.results.classList.contains("hidden"));
 }
 
 function renderPickMeta() {
-  if (!previewVisible()) {
+  const selected = state.selectedIndex != null || state.selectedRemovedT != null;
+  if (!previewVisible() || !selected) {
     el.pickBar.classList.add("hidden");
+    el.pickLon.value = "";
+    el.pickLat.value = "";
+    syncPickDrawer();
     return;
   }
   el.pickBar.classList.remove("hidden");
+  syncPickDrawer();
   const i = state.selectedIndex;
   const removedT = state.selectedRemovedT;
-  if (i == null && removedT == null) {
-    el.pickIdle.classList.remove("hidden");
-    el.pickActive.classList.add("hidden");
-    el.pickLon.value = "";
-    el.pickLat.value = "";
-    return;
-  }
-  el.pickIdle.classList.add("hidden");
-  el.pickActive.classList.remove("hidden");
   const nEdit = state.result.edited.size;
   const nDel = (state.result.deletedTs || []).length;
   const manualBits = [];
@@ -482,7 +521,7 @@ function deleteSelectedPoint() {
     if (found) selectCorrIndex(found.index);
     else renderPickMeta();
   } else renderPickMeta();
-  setStatus(`已删除 ${fmtCst(p.t)} 的点。下载结果将不含该点。`);
+  setStatus(`已删除 ${fmtCst(p.t)} 的点。保存的结果将不含该点。`);
 }
 
 function selectCorrIndex(corrIndex) {
@@ -508,7 +547,6 @@ function selectOutByT(t) {
     state.viewCorrected.find((q) => q.t === t);
   if (!p) return false;
   selectCorrIndex(p.index);
-  setStatus(`已选中 ${fmtCst(p.t)}。可拖动标记、改坐标、转换或删除。`);
   return true;
 }
 
@@ -516,11 +554,15 @@ function onMapPick(latlng, hint) {
   if (!state.result) return;
   if (hint && hint.kind === "removed" && hint.t != null) {
     selectRemoved(hint.t);
+    collapseDrawerForPick();
     setStatus(`已选中删除点 ${fmtCst(hint.t)}。可「恢复到输出」或先改坐标再恢复。`);
     return;
   }
   if (hint && hint.kind === "out" && hint.t != null) {
-    if (selectOutByT(hint.t)) return;
+    if (selectOutByT(hint.t)) {
+      collapseDrawerForPick();
+      return;
+    }
   }
   if (!state.viewCorrected.length && !state.viewRemoved.length) return;
   const radius = pickRadiusM();
@@ -551,13 +593,12 @@ function onMapPick(latlng, hint) {
   }
   if (kind === "removed") {
     selectRemoved(hit.point.t);
+    collapseDrawerForPick();
     setStatus(`已选中删除点 ${fmtCst(hit.point.t)}。可「恢复到输出」或先改坐标再恢复。`);
     return;
   }
   selectCorrIndex(hit.point.index);
-  setStatus(
-    `已选中 ${fmtCst(hit.point.t)}。可拖动标记、改坐标、转换或删除。`
-  );
+  collapseDrawerForPick();
 }
 
 function stepSelected(delta) {
@@ -610,38 +651,21 @@ function redrawMap(fit) {
     return false;
   }
   const view = alignTracks(original, corrected);
+  renderPickMeta();
+  syncChrome();
   drawView(view, { fit });
   if (state.selectedIndex != null || state.selectedRemovedT != null) {
     bindSelectMarker();
   }
   const nPts = Math.max(original.length, corrected.length);
-  let msg =
-    fmtCst(win.t0) +
-    " → " +
-    fmtCst(win.t1) +
-    "\n原始 " +
-    view.nOriginal +
-    " 点 · 纠偏 " +
-    view.nCorrected +
-    " 点 · 改动 " +
-    view.changed.length +
-    " · 删除 " +
-    view.removed.length;
-  const nEdit = state.result.edited ? state.result.edited.size : 0;
-  const nDel = (state.result.deletedTs || []).length;
-  if (nEdit || nDel) {
-    msg += " · 手动改 " + nEdit + " · 手动删 " + nDel;
-  }
   if (nPts > POINT_WARN_LIMIT) {
-    msg +=
-      "\n警告：点数 > " +
-      POINT_WARN_LIMIT +
-      "，浏览器可能较卡，建议缩小时间范围。";
-    setStatus(msg, "warn");
+    setStatus(
+      "点数超过 " + POINT_WARN_LIMIT + "，浏览器可能较卡，建议缩小时间范围。",
+      "warn"
+    );
   } else {
-    setStatus(msg);
+    setStatus("");
   }
-  renderPickMeta();
   return true;
 }
 
@@ -659,7 +683,30 @@ function resetOutputs() {
   el.stats.classList.add("hidden");
   el.stats.innerHTML = "";
   el.tables.innerHTML = "";
-  el.previewBlock.classList.add("hidden");
+  el.results.classList.add("hidden");
+  el.formatChip.textContent = "";
+  el.formatChip.classList.add("hidden");
+  setCorrectLabel();
+  setDetailOpen(false);
+  setPreviewOpen(false);
+  setStatus("");
+}
+
+function setCorrectLabel(text) {
+  el.btnCorrect.textContent = text || "开始纠偏";
+}
+
+function showFormat(fmt) {
+  if (fmt === "dol") {
+    el.formatChip.textContent = "人生点点 / DoL";
+    el.formatChip.classList.remove("hidden");
+  } else if (fmt === "footprint") {
+    el.formatChip.textContent = "一生足迹";
+    el.formatChip.classList.remove("hidden");
+  } else {
+    el.formatChip.textContent = "";
+    el.formatChip.classList.add("hidden");
+  }
 }
 
 el.fileInput.addEventListener("change", () => {
@@ -669,24 +716,14 @@ el.fileInput.addEventListener("change", () => {
   if (!file) {
     el.fileName.textContent = "未选择";
     el.btnCorrect.disabled = true;
-    el.dedupeRow.classList.remove("hidden");
-    setStatus("请选择一生足迹或人生点点导出的 CSV，然后点击「开始纠偏」。");
+    setStatus("");
     return;
   }
   el.fileName.textContent = file.name;
   el.btnCorrect.disabled = false;
   peekFormat(file).then((fmt) => {
-    el.dedupeRow.classList.remove("hidden");
-    if (fmt === "dol") {
-      el.noDedupe.checked = true;
-      setStatus("已识别为人生点点 / DoL。点击「开始纠偏」。");
-    } else if (fmt === "footprint") {
-      el.noDedupe.checked = false;
-      setStatus("已识别为一生足迹。点击「开始纠偏」。");
-    } else {
-      el.noDedupe.checked = false;
-      setStatus("已选择 " + file.name + "。点击「开始纠偏」（将按表头识别格式）。");
-    }
+    showFormat(fmt);
+    el.noDedupe.checked = fmt === "dol";
   });
 });
 
@@ -694,12 +731,15 @@ el.btnCorrect.addEventListener("click", async () => {
   if (!state.file) return;
   el.btnCorrect.disabled = true;
   el.btnDownload.disabled = true;
+  setDetailOpen(false);
+  setPreviewOpen(false);
   setStatus("正在读取 " + state.file.name + " …");
   let text;
   try {
     text = await state.file.text();
   } catch (e) {
     el.btnCorrect.disabled = false;
+    setCorrectLabel();
     setStatus("读取失败：" + (e.message || e), "err");
     return;
   }
@@ -708,12 +748,15 @@ el.btnCorrect.addEventListener("click", async () => {
   const onMessage = (event) => {
     const msg = event.data;
     if (msg.type === "progress") {
-      setStatus(`正在纠偏 ${msg.processed} / ${msg.total} 段…`);
+      const label = `正在纠偏 ${msg.processed} / ${msg.total} 段`;
+      setCorrectLabel(label);
+      setStatus(label + "…");
       return;
     }
     w.removeEventListener("message", onMessage);
     w.removeEventListener("error", onError);
     el.btnCorrect.disabled = false;
+    setCorrectLabel();
     if (msg.type === "error") {
       setStatus("纠偏失败：" + msg.error, "err");
       return;
@@ -726,24 +769,25 @@ el.btnCorrect.addEventListener("click", async () => {
     state.selectedIndex = null;
     clearSelectMarker();
     el.btnDownload.disabled = false;
+    el.results.classList.remove("hidden");
+    setDetailOpen(false);
+    setPreviewOpen(false);
     renderStats(state.result);
     renderTables(state.result);
-    el.previewBlock.classList.remove("hidden");
     fillDateRange(msg);
-    setStatus(
-      `完成。转换 ${msg.fixedTotal} 点，删除 ${msg.removedTotal} 点。可下载结果，或改时间后点「显示」。`
-    );
     el.btnShow.click();
   };
   const onError = (err) => {
     w.removeEventListener("message", onMessage);
     w.removeEventListener("error", onError);
     el.btnCorrect.disabled = false;
+    setCorrectLabel();
     setStatus("Worker 错误：" + (err.message || err), "err");
   };
   w.addEventListener("message", onMessage);
   w.addEventListener("error", onError);
   setStatus("正在纠偏…");
+  setCorrectLabel("正在纠偏…");
   w.postMessage({
     text,
     fileName: state.file.name,
@@ -770,6 +814,19 @@ el.btnShow.addEventListener("click", () => {
     setStatus("请填写开始日期与结束日期。", "err");
     return;
   }
+  redrawMap(true);
+});
+
+el.tables.addEventListener("click", (event) => {
+  const btn = event.target.closest(".trip");
+  if (!btn || !state.result) return;
+  const [d0, c0] = splitCst(btn.dataset.t0);
+  const [d1, c1] = splitCst(btn.dataset.t1);
+  if (!d0 || !d1) return;
+  el.dateFrom.value = d0;
+  el.clockFrom.value = c0;
+  el.dateTo.value = d1;
+  el.clockTo.value = c1;
   redrawMap(true);
 });
 
@@ -844,6 +901,104 @@ el.pickLat.addEventListener("keydown", (e) => {
   if (e.key === "Enter") applyFromInputs();
 });
 
+let chromeKey = "";
+
+function isPhone() {
+  return window.matchMedia("(max-width: 960px)").matches;
+}
+
+let drawerTimer = 0;
+
+function setDrawer(open) {
+  window.clearTimeout(drawerTimer);
+  const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  el.drawerToggle.setAttribute("aria-expanded", open ? "true" : "false");
+  if (open) {
+    el.drawerToggle.textContent = "收起";
+    el.rail.classList.remove("collapsed", "behind-pick");
+    void el.rail.offsetHeight;
+    el.rail.classList.add("expanded");
+    syncChrome();
+    return;
+  }
+  el.rail.classList.remove("expanded");
+  drawerTimer = window.setTimeout(() => {
+    if (el.rail.classList.contains("expanded")) return;
+    el.rail.classList.add("collapsed");
+    el.drawerToggle.textContent = "轨迹纠偏";
+    syncChrome();
+  }, reduce ? 0 : 320);
+}
+
+function collapseDrawerForPick() {
+  if (isPhone()) setDrawer(false);
+}
+
+function syncPickDrawer() {
+  const hide = isPhone() && !el.pickBar.classList.contains("hidden");
+  el.rail.classList.toggle("behind-pick", hide);
+  if (hide) {
+    window.clearTimeout(drawerTimer);
+    el.rail.classList.remove("expanded");
+    el.rail.classList.add("collapsed");
+    el.drawerToggle.setAttribute("aria-expanded", "false");
+    el.drawerToggle.textContent = "轨迹纠偏";
+  }
+  syncChrome();
+}
+
+function syncChrome() {
+  const rail = el.rail.getBoundingClientRect();
+  const railGone =
+    el.rail.classList.contains("collapsed") || el.rail.classList.contains("behind-pick");
+  const pickH = el.pickBar.classList.contains("hidden")
+    ? 0
+    : Math.ceil(el.pickBar.getBoundingClientRect().height) + 24;
+  let left = 48;
+  let bottom = Math.max(28, pickH);
+  if (!railGone) {
+    if (isPhone()) bottom = Math.max(bottom, Math.ceil(window.innerHeight - rail.top));
+    else left = Math.max(left, Math.ceil(rail.right) + 16);
+  }
+  const pad = { top: 48, right: 48, bottom, left };
+  document.documentElement.style.setProperty("--chrome-bottom", "0px");
+  setViewPadding(pad);
+  const key = `${pad.left}:${pad.bottom}`;
+  if (key === chromeKey) return;
+  chromeKey = key;
+  invalidateMap();
+  refitMap();
+}
+
+function setDetailOpen(open) {
+  el.detailFold.classList.toggle("open", open);
+  el.sheetToggle.textContent = open ? "收起" : "展开";
+  el.sheetToggle.setAttribute("aria-expanded", open ? "true" : "false");
+}
+
+function setPreviewOpen(open) {
+  el.previewFold.classList.toggle("open", open);
+  el.previewToggle.textContent = open ? "收起" : "展开";
+  el.previewToggle.setAttribute("aria-expanded", open ? "true" : "false");
+}
+
+function initSheet() {
+  el.drawerToggle.addEventListener("click", () => {
+    setDrawer(!el.rail.classList.contains("expanded"));
+  });
+  el.sheetToggle.addEventListener("click", () => {
+    setDetailOpen(el.sheetToggle.getAttribute("aria-expanded") !== "true");
+  });
+  el.previewToggle.addEventListener("click", () => {
+    setPreviewOpen(el.previewToggle.getAttribute("aria-expanded") !== "true");
+  });
+  const observer = new ResizeObserver(() => syncPickDrawer());
+  observer.observe(el.rail);
+  window.addEventListener("resize", () => syncPickDrawer());
+  syncPickDrawer();
+}
+
 initMap();
 setPickHandler(onMapPick);
 renderPickMeta();
+initSheet();

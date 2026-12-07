@@ -8,6 +8,16 @@ let layerGroup = null;
 let selectMarker = null;
 let pickHandler = null;
 let suppressMapPick = false;
+let viewPadding = { top: 36, right: 48, bottom: 120, left: 36 };
+
+export function setViewPadding(padding) {
+  viewPadding = {
+    top: padding.top,
+    right: padding.right,
+    bottom: padding.bottom,
+    left: padding.left,
+  };
+}
 
 function emitPick(latlng, hint) {
   if (!pickHandler) return;
@@ -279,8 +289,24 @@ export function drawView(view, options = {}) {
   }
 
   if (fit && bounds.length) {
-    map.fitBounds(bounds, { padding: [40, 40] });
+    lastBounds = bounds;
+    applyFit(bounds);
   }
+}
+
+let lastBounds = null;
+
+function applyFit(bounds) {
+  map.fitBounds(bounds, {
+    paddingTopLeft: [viewPadding.left, viewPadding.top],
+    paddingBottomRight: [viewPadding.right, viewPadding.bottom],
+    animate: false,
+  });
+}
+
+export function refitMap() {
+  if (!map || !lastBounds) return;
+  applyFit(lastBounds);
 }
 
 export function invalidateMap() {
