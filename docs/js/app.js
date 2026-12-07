@@ -698,7 +698,7 @@ function setCorrectLabel(text) {
 
 function showFormat(fmt) {
   if (fmt === "dol") {
-    el.formatChip.textContent = "人生点点 / DoL";
+    el.formatChip.textContent = "人生点点";
     el.formatChip.classList.remove("hidden");
   } else if (fmt === "footprint") {
     el.formatChip.textContent = "一生足迹";
