@@ -1,9 +1,9 @@
-const CACHE = "track-correct-v2";
+const CACHE = "track-correct-v4";
 
 const PRECACHE = [
   "./",
   "./index.html",
-  "./css/app.css",
+  "./css/app.css?v=3",
   "./js/app.js",
   "./js/map.js",
   "./js/process.js",
@@ -75,6 +75,9 @@ async function networkFirstPage(request) {
 }
 
 async function cacheFirst(request) {
+  if (request.cache === "reload" || request.cache === "no-store" || request.cache === "no-cache") {
+    return fetch(request);
+  }
   const hit = await caches.match(request);
   if (hit) return hit;
   return fetch(request);

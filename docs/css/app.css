@@ -1,6 +1,14 @@
 html, body {
   margin: 0;
+  position: fixed;
+  inset: 0;
+  width: 100%;
   height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+body {
   font-family: "PingFang SC", "Helvetica Neue", sans-serif;
   color: #1a1a1a;
 }
@@ -71,6 +79,7 @@ html, body {
   left: 12px;
   width: 360px;
   max-height: calc(100vh - 24px);
+  max-height: calc(100dvh - 24px);
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
@@ -631,6 +640,7 @@ button.text:disabled {
     bottom: 0;
     width: auto;
     max-height: 50vh;
+    max-height: 50dvh;
     border-radius: 16px 16px 0 0;
   }
 
