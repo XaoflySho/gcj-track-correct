@@ -1,4 +1,4 @@
-const CACHE = "track-correct-v1";
+const CACHE = "track-correct-v2";
 
 const PRECACHE = [
   "./",
